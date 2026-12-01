@@ -1,0 +1,307 @@
+<#
+.SYNOPSIS
+    Fetches the announced IPv4 prefixes for an ASN and merges them into a
+    FortiGate-style CIDR blocklist file (one prefix per line), de-duplicated
+    and sorted numerically to match the existing file layout.
+
+.DESCRIPTION
+    - Accepts an ASN as "AS27411", "27411", or any URL containing AS#####
+      (e.g. an abuseipdb.com/check/AS27411 link).
+    - Pulls the ASN's announced prefixes from RIPEstat (public, no API key).
+    - Merges them into your copy of asn_block1.1.txt, removes exact duplicates,
+      and sorts every entry by real numeric IP order.
+    - IPv4 only by default (the existing list is IPv4). Use -IncludeIPv6 to keep v6.
+    - Optionally collapses subnets already covered by a larger block (-Aggregate).
+    - Updates a LOCAL file (optionally git commit/push), OR edits the file
+      directly on GitHub via the Contents API when a token is supplied or
+      an interactive GitHub login is used.
+
+.PARAMETER Asn
+    The ASN. "AS27411", "27411", or a URL/string containing AS#####.
+
+.PARAMETER Path
+    Path to the local blocklist file to edit. Default: .\asn_block1.1.txt
+
+.PARAMETER IncludeIPv6
+    Keep IPv6 prefixes too. Default is IPv4 only.
+
+.PARAMETER Aggregate
+    Remove any CIDR that is fully contained in a larger CIDR in the final set.
+
+.PARAMETER Commit
+    git add + commit the file after writing (run from inside the repo).
+
+.PARAMETER Push
+    Implies -Commit, then git push.
+
+.PARAMETER GitHubToken
+    A GitHub PAT (Contents: Read and write). If supplied, the script reads and
+    updates the file directly on GitHub instead of touching a local clone.
+
+.PARAMETER GitHubLogin
+    Use an interactive GitHub login instead of a PAT. This requires the GitHub
+    CLI ("gh" - https://cli.github.com/) to be installed. If "gh" isn't already
+    authenticated, an interactive browser/device-code login is started; the
+    resulting session token is then used to read/update the file via the
+    GitHub API, the same as -GitHubToken. If both -GitHubToken and
+    -GitHubLogin are supplied, the explicit -GitHubToken wins.
+
+.PARAMETER Repo
+    owner/name for the API path. Default: Angrypanda06/fortigate-blocks
+
+.PARAMETER Branch
+    Branch for the API update. Default: main
+
+.PARAMETER RemotePath
+    Path of the file within the repo for the API update. Default: asn_block1.1.txt
+
+.EXAMPLE
+    .\Update-AsnBlocklist.ps1 -Asn 27411 -Path "C:\repo\fortigate-blocks\asn_block1.1.txt"
+
+.EXAMPLE
+    .\Update-AsnBlocklist.ps1 -Asn https://www.abuseipdb.com/check/AS27411 -Push
+
+.EXAMPLE
+    $env:GH_PAT = "github_pat_xxx"
+    .\Update-AsnBlocklist.ps1 -Asn 27411 -GitHubToken $env:GH_PAT
+
+.EXAMPLE
+    # Interactive login instead of a stored PAT (requires GitHub CLI "gh")
+    .\Update-AsnBlocklist.ps1 -Asn 27411 -GitHubLogin
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$Asn,
+
+    [string]$Path = ".\asn_block1.1.txt",
+
+    [switch]$IncludeIPv6,
+    [switch]$Aggregate,
+    [switch]$Commit,
+    [switch]$Push,
+
+    [string]$GitHubToken,
+    [switch]$GitHubLogin,
+    [string]$Repo       = "Angrypanda06/fortigate-blocks",
+    [string]$Branch     = "main",
+    [string]$RemotePath = "asn_block1.1.txt"
+)
+
+$ErrorActionPreference = "Stop"
+
+# PowerShell 5.1 can default to old TLS; force 1.2 so the web calls succeed.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
+# ---------- helpers ----------
+
+function Get-AsnNumber {
+    param([string]$Text)
+    # Prefer an "AS#####" token anywhere in the string (handles URLs)...
+    $m = [regex]::Match($Text, 'AS(\d{1,10})', 'IgnoreCase')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    # ...otherwise accept a bare number like 27411.
+    $m = [regex]::Match($Text, '^\s*(\d{1,10})\s*$')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    throw "Could not find an ASN in '$Text'. Use AS27411, 27411, or a URL containing AS#####."
+}
+
+# Convert an IPv4 address string to a UInt32 so we can sort/compare numerically.
+function ConvertTo-UInt32 {
+    param([string]$Ip)
+    $o = $Ip.Split('.')
+    return ([uint32]$o[0] -shl 24) -bor ([uint32]$o[1] -shl 16) -bor ([uint32]$o[2] -shl 8) -bor [uint32]$o[3]
+}
+
+# Parse "a.b.c.d/len" -> object with numeric start/end for sorting & containment.
+function Get-CidrInfo {
+    param([string]$Cidr)
+    $parts = $Cidr.Split('/')
+    if ($Cidr.Contains(':')) {
+        return [pscustomobject]@{ Cidr = $Cidr; IsV6 = $true; Start = [uint64]0; End = [uint64]0; Prefix = [int]($parts[1]) }
+    }
+    $net    = ConvertTo-UInt32 $parts[0]
+    $prefix = [int]$parts[1]
+    $size   = [uint64]([math]::Pow(2, 32 - $prefix))
+    $start  = [uint64]$net
+    return [pscustomobject]@{
+        Cidr   = $Cidr
+        IsV6   = $false
+        Start  = $start
+        End    = $start + $size - 1
+        Prefix = $prefix
+    }
+}
+
+function Get-AnnouncedPrefixes {
+    param([int]$AsNumber)
+    $url = "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS$AsNumber"
+    Write-Host "Querying RIPEstat for AS$AsNumber ..." -ForegroundColor Cyan
+    $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 60
+    $prefixes = @($resp.data.prefixes | ForEach-Object { $_.prefix })
+    if (-not $prefixes -or $prefixes.Count -eq 0) {
+        throw "RIPEstat returned no prefixes for AS$AsNumber."
+    }
+    return $prefixes
+}
+
+# Interactive GitHub login via the official GitHub CLI ("gh"). Returns a bearer
+# token for the authenticated session so the rest of the script can talk to
+# the GitHub API exactly as it would with an explicit -GitHubToken.
+function Get-InteractiveGitHubToken {
+    param([string]$HostName = "github.com")
+
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $ghCmd) {
+        throw "GitHub CLI ('gh') not found on PATH. Install it from https://cli.github.com/ " +
+              "and re-run with -GitHubLogin, or supply -GitHubToken with a personal access token instead."
+    }
+
+    # See if gh is already authenticated for this host.
+    & gh auth status --hostname $HostName *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Not logged in to GitHub CLI for $HostName. Starting interactive login..." -ForegroundColor Cyan
+        Write-Host "Follow the prompts (browser or device code) to authenticate." -ForegroundColor Cyan
+        & gh auth login --hostname $HostName --git-protocol https
+        if ($LASTEXITCODE -ne 0) {
+            throw "Interactive GitHub login was cancelled or failed."
+        }
+    }
+    else {
+        Write-Host "Using existing GitHub CLI session for $HostName." -ForegroundColor Green
+    }
+
+    $token = (& gh auth token --hostname $HostName 2>$null | Out-String).Trim()
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        throw "Could not retrieve a token from the GitHub CLI session. Try 'gh auth login' manually, " +
+              "or supply -GitHubToken with a personal access token instead."
+    }
+    return $token
+}
+
+# ---------- gather ----------
+
+$asNumber    = Get-AsnNumber $Asn
+$newPrefixes = Get-AnnouncedPrefixes $asNumber
+Write-Host ("AS{0} announces {1} prefix(es)." -f $asNumber, $newPrefixes.Count) -ForegroundColor Green
+
+# Resolve how we'll authenticate against the GitHub API, if at all.
+# -GitHubToken (explicit PAT) wins if both are supplied.
+if ([string]::IsNullOrWhiteSpace($GitHubToken) -and $GitHubLogin) {
+    $GitHubToken = Get-InteractiveGitHubToken -HostName "github.com"
+}
+elseif ($GitHubLogin -and -not [string]::IsNullOrWhiteSpace($GitHubToken)) {
+    Write-Warning "Both -GitHubToken and -GitHubLogin were supplied; using the explicit -GitHubToken."
+}
+
+$usingApi = -not [string]::IsNullOrWhiteSpace($GitHubToken)
+
+# Load existing content (from GitHub API or local file)
+$existingLines = @()
+$fileSha       = $null
+$headers       = $null
+
+if ($usingApi) {
+    $apiUrl  = "https://api.github.com/repos/$Repo/contents/$RemotePath" + "?ref=$Branch"
+    $headers = @{
+        Authorization = "Bearer $GitHubToken"
+        "User-Agent"  = "Update-AsnBlocklist"
+        Accept        = "application/vnd.github+json"
+    }
+    Write-Host "Reading $RemotePath from $Repo@$Branch via GitHub API ..." -ForegroundColor Cyan
+    $meta          = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get -TimeoutSec 60
+    $fileSha       = $meta.sha
+    $b64clean      = ($meta.content -replace '\s', '')   # GitHub wraps base64 with newlines
+    $decoded       = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64clean))
+    $existingLines = $decoded -split "`r?`n"
+}
+elseif (Test-Path $Path) {
+    $existingLines = Get-Content -Path $Path
+}
+else {
+    Write-Warning "No existing file at '$Path' - a NEW file will be created with only this ASN's prefixes."
+    Write-Warning "If you meant to merge into your main list, cancel and pass the right -Path (or use -GitHubToken/-GitHubLogin)."
+}
+
+# ---------- merge / dedup / filter ----------
+
+$all = New-Object System.Collections.Generic.HashSet[string]
+
+foreach ($line in ($existingLines + $newPrefixes)) {
+    $c = $line.Trim()
+    if ([string]::IsNullOrWhiteSpace($c)) { continue }
+    if ($c.StartsWith('#')) { continue }                       # skip comment lines
+    if (-not $IncludeIPv6 -and $c.Contains(':')) { continue }  # drop IPv6 unless asked
+    [void]$all.Add($c)
+}
+
+# Build sortable objects
+$infos = foreach ($c in $all) {
+    try { Get-CidrInfo $c } catch { Write-Warning "Skipping unparsable entry: $c" }
+}
+
+# Sort numerically: IPv4 by start then prefix; IPv6 appended after (text sort)
+$v4 = @($infos | Where-Object { -not $_.IsV6 } | Sort-Object Start, Prefix)
+$v6 = @($infos | Where-Object { $_.IsV6 }     | Sort-Object Cidr)
+
+# Optional: collapse CIDRs already covered by a larger CIDR (IPv4 only)
+if ($Aggregate -and $v4.Count -gt 0) {
+    $kept   = New-Object System.Collections.Generic.List[object]
+    $curEnd = [int64]-1
+    foreach ($b in $v4) {        # sorted by Start, then Prefix (widest first at same start)
+        if ($kept.Count -eq 0 -or [int64]$b.Start -gt $curEnd) {
+            $kept.Add($b); $curEnd = [int64]$b.End
+        }
+        elseif ([int64]$b.End -gt $curEnd) {
+            $kept.Add($b); $curEnd = [int64]$b.End
+        }
+        # else: fully contained -> drop
+    }
+    $removed = $v4.Count - $kept.Count
+    if ($removed -gt 0) { Write-Host "Aggregation removed $removed redundant subnet(s)." -ForegroundColor Yellow }
+    $v4 = $kept
+}
+
+$finalCidrs = @($v4 | ForEach-Object { $_.Cidr }) + @($v6 | ForEach-Object { $_.Cidr })
+
+$beforeCount = @($existingLines | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }).Count
+$afterCount  = $finalCidrs.Count
+Write-Host ("Entries: {0} -> {1} (added {2})." -f $beforeCount, $afterCount, ($afterCount - $beforeCount)) -ForegroundColor Green
+
+# Join with LF; single trailing newline.
+$output = ($finalCidrs -join "`n") + "`n"
+
+# ---------- write ----------
+
+if ($usingApi) {
+    $b64  = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($output))
+    $body = @{
+        message = "Add AS$asNumber prefixes; dedup + sort"
+        content = $b64
+        branch  = $Branch
+        sha     = $fileSha
+    } | ConvertTo-Json
+    $putUrl = "https://api.github.com/repos/$Repo/contents/$RemotePath"
+    Write-Host "Committing updated file to $Repo@$Branch via GitHub API ..." -ForegroundColor Cyan
+    $result = Invoke-RestMethod -Uri $putUrl -Headers $headers -Method Put -Body $body -TimeoutSec 60
+    Write-Host ("Pushed. Commit: {0}" -f $result.commit.sha) -ForegroundColor Green
+}
+else {
+    # Resolve to a full path (works whether or not the file already exists).
+    $dir = Split-Path -Path $Path -Parent
+    if ([string]::IsNullOrWhiteSpace($dir)) { $dir = (Get-Location).Path }
+    $dir      = (Resolve-Path -LiteralPath $dir).Path
+    $fullPath = Join-Path $dir (Split-Path -Path $Path -Leaf)
+
+    # Write UTF-8 without a BOM so FortiGate / git see clean ASCII.
+    [System.IO.File]::WriteAllText($fullPath, $output, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Wrote $fullPath" -ForegroundColor Green
+
+    if ($Commit -or $Push) {
+        git add -- $Path
+        git commit -m "Add AS$asNumber prefixes; dedup + sort"
+        if ($Push) { git push }
+        Write-Host ("git commit complete{0}." -f $(if ($Push) { ' and pushed' } else { '' })) -ForegroundColor Green
+    }
+}
